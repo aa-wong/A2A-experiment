@@ -1,0 +1,25 @@
+{
+  "name": "summarizer-ts",
+  "private": true,
+  "version": "0.2.0",
+  "description": "A2A Agent B - Summarizer (TypeScript). M4: real Bedrock-backed summaries.",
+  "type": "module",
+  "scripts": {
+    "start": "tsx src/summarizer.ts",
+    "test-client": "tsx src/test_client.ts"
+  },
+  "dependencies": {
+    "@a2a-js/sdk": "^0.3.13",
+    "@anthropic-ai/bedrock-sdk": "^0.28.1",
+    "dotenv": "^16.4.5",
+    "express": "^5.1.0",
+    "uuid": "^11.0.0"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.0",
+    "@types/node": "^22.7.0",
+    "@types/uuid": "^10.0.0",
+    "tsx": "^4.19.1",
+    "typescript": "^5.6.2"
+  }
+}
