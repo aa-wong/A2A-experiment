@@ -1,0 +1,12 @@
+[project]
+name = "editor"
+version = "0.1.0"
+description = "A2A Agent C — Editor (Python). M7: agent-to-agent — calls Researcher + Summarizer as an A2A client from inside its executor."
+requires-python = ">=3.10"
+dependencies = [
+    "a2a-sdk[http-server,grpc]>=1.0.0",
+    "anthropic[bedrock]>=0.40.0",
+    "httpx>=0.27",
+    "python-dotenv>=1.0.0",
+    "uvicorn>=0.30",
+]

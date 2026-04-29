@@ -1,16 +1,14 @@
-"""A2A Orchestrator. M5: chain Agent A (Researcher) -> Agent B (Summarizer).
+"""A2A Orchestrator.
 
-Flow:
-    1. Discover both agent cards via /.well-known/agent-card.json (httpx — visible
-       in the narration so the protocol is obvious).
-    2. `create_client(base_url)` for each — the a2a-sdk then picks the right
-       transport from the card.
-    3. Call Agent A with the topic. Collect the text from `message` events.
-    4. Call Agent B with A's output as input. Print B's summary.
+M5 mode (default): orchestrator-mediated chain A (Researcher) → B (Summarizer).
+M7 mode (`--via-editor`): orchestrator makes ONE call to Editor, and Editor
+itself acts as an A2A client internally to call Researcher and Summarizer —
+proving the peer-to-peer claim.
 
-Run from the repo root (both agents must already be running):
-    uv run orchestrator.py "octopuses"
-    uv run orchestrator.py              # defaults to "the Agent2Agent protocol"
+Run from this directory (relevant agents must already be running):
+    uv run orchestrator.py "octopuses"                # M5 chain
+    uv run orchestrator.py "octopuses" --via-editor   # M7 via Editor
+    uv run orchestrator.py                            # defaults topic
 """
 import asyncio
 import json
@@ -19,11 +17,14 @@ import uuid
 from typing import Any
 
 import httpx
-from a2a.client import create_client
-from a2a.types.a2a_pb2 import Message, Part, Role, SendMessageRequest
+from a2a.client import ClientConfig, create_client
+from a2a.types.a2a_pb2 import Message, Part, Role, SendMessageRequest, TaskState
+
+CLIENT_TIMEOUT_SECONDS = 180.0
 
 RESEARCHER_BASE_URL = "http://localhost:8001"
 SUMMARIZER_BASE_URL = "http://localhost:8002"
+EDITOR_BASE_URL = "http://localhost:8003"
 CARD_PATH = "/.well-known/agent-card.json"
 
 
@@ -41,8 +42,18 @@ def summarize_card(card: dict[str, Any]) -> str:
 
 
 async def call_agent(base_url: str, text: str, label: str) -> str:
-    """Send `text` to the agent at `base_url`, return concatenated message text."""
-    client = await create_client(base_url)
+    """Send `text` to the agent at `base_url`, return concatenated text.
+
+    Handles both streaming (M6 — Researcher emits artifact_update chunks with
+    append=True) and non-streaming agents transparently. Streamed deltas are
+    printed inline so you can watch tokens arrive.
+
+    We supply a long-timeout httpx client via ClientConfig because the Editor's
+    full cascade (Researcher + Summarizer + its own Claude call) can take longer
+    than the default httpx timeout.
+    """
+    http = httpx.AsyncClient(timeout=CLIENT_TIMEOUT_SECONDS)
+    client = await create_client(base_url, client_config=ClientConfig(httpx_client=http))
     try:
         request = SendMessageRequest(
             message=Message(
@@ -55,23 +66,45 @@ async def call_agent(base_url: str, text: str, label: str) -> str:
         print(f"  payload: {text!r}")
 
         collected: list[str] = []
+        in_stream = False
         async for event in client.send_message(request):
             kind = event.WhichOneof("payload")
+            if kind == "artifact_update":
+                if not in_stream:
+                    print(f"← [{label}] event: artifact_update (streaming)")
+                    print(f"  [{label}] ", end="", flush=True)
+                    in_stream = True
+                for part in event.artifact_update.artifact.parts:
+                    if part.text:
+                        collected.append(part.text)
+                        print(part.text, end="", flush=True)
+                if event.artifact_update.last_chunk:
+                    print()
+                    in_stream = False
+                continue
+
+            if in_stream:
+                print()
+                in_stream = False
+
             print(f"← [{label}] event: {kind}")
             if kind == "message":
                 for part in event.message.parts:
                     if part.text:
                         collected.append(part.text)
-            elif kind == "artifact_update":
-                for part in event.artifact_update.artifact.parts:
-                    if part.text:
-                        collected.append(part.text)
-        return "\n".join(collected).strip()
+            elif kind == "status_update":
+                state_name = TaskState.Name(event.status_update.status.state)
+                print(f"  [{label}] status -> {state_name}")
+            elif kind == "task":
+                state_name = TaskState.Name(event.task.status.state)
+                print(f"  [{label}] task id={event.task.id} state={state_name}")
+        return "".join(collected).strip()
     finally:
         await client.close()
+        await http.aclose()
 
 
-async def main(topic: str) -> None:
+async def run_chain(topic: str) -> None:
     print("=" * 60)
     print("Step 1 — Discover both agents via their Agent Cards")
     print("=" * 60)
@@ -107,6 +140,41 @@ async def main(topic: str) -> None:
     print(json.dumps({"topic": topic, "facts": facts, "summary": summary}, indent=2))
 
 
+async def run_via_editor(topic: str) -> None:
+    print("=" * 60)
+    print("Step 1 — Discover Agent C (Editor) via its Agent Card")
+    print("=" * 60)
+    editor_card = await fetch_card(EDITOR_BASE_URL)
+    print(f"  C @ {EDITOR_BASE_URL}: {summarize_card(editor_card)}")
+    print()
+
+    print("=" * 60)
+    print(f"Step 2 — Ask Editor to compose a brief on {topic!r}")
+    print("  (Editor will internally call Researcher + Summarizer as an A2A client.)")
+    print("=" * 60)
+    brief = await call_agent(EDITOR_BASE_URL, topic, label="C")
+    print()
+    print("Editor returned:")
+    print(brief)
+    print()
+
+    print("=" * 60)
+    print("Agent-to-agent cascade complete (one orchestrator call, three agents involved)")
+    print("=" * 60)
+    print(json.dumps({"topic": topic, "brief": brief}, indent=2))
+
+
+def parse_args(argv: list[str]) -> tuple[str, bool]:
+    args = [a for a in argv[1:] if a]
+    via_editor = "--via-editor" in args
+    positional = [a for a in args if not a.startswith("--")]
+    topic = positional[0] if positional else "the Agent2Agent protocol"
+    return topic, via_editor
+
+
 if __name__ == "__main__":
-    topic = sys.argv[1] if len(sys.argv) > 1 else "the Agent2Agent protocol"
-    asyncio.run(main(topic))
+    topic, via_editor = parse_args(sys.argv)
+    if via_editor:
+        asyncio.run(run_via_editor(topic))
+    else:
+        asyncio.run(run_chain(topic))
